@@ -36,7 +36,7 @@ FlashAttention (Dao et al., 2022 / 2023) eliminates the N x N HBM memory bottlen
      are skipped entirely, saving ~50% of FLOPs and memory access.
 """
 
-from typing import Optional, Tuple
+from typing import Optional
 import math
 
 try:
@@ -60,164 +60,265 @@ except ImportError:
 
 if TRITON_AVAILABLE:
 
+    # Log2(e) for converting natural-base softmax scale to hardware exp2
+    _LOG2_E = 1.4426950408889634
+
+    @triton.jit
+    def _attn_fwd_inner(
+        acc,
+        l_i,
+        m_i,
+        q,
+        k_base,
+        v_base,
+        stride_kn,
+        stride_kd,
+        stride_vn,
+        stride_vd,
+        qk_scale,
+        offs_m,
+        offs_d,
+        seq_len_k,
+        head_dim,
+        causal_offset,
+        start_lo,
+        start_hi,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+        EVEN_D: tl.constexpr,
+        CHECK_N: tl.constexpr,
+        CHECK_CAUSAL: tl.constexpr,
+    ):
+        """Inner loop over a contiguous range of K/V blocks [start_lo, start_hi)."""
+        for start_n in range(start_lo, start_hi, BLOCK_N):
+            offs_n = start_n + tl.arange(0, BLOCK_N)
+
+            # Coalesced K load of shape [BLOCK_N, BLOCK_D], then transposed in SRAM
+            k_ptrs = k_base + offs_n[:, None] * stride_kn + offs_d[None, :] * stride_kd
+            if EVEN_D:
+                if CHECK_N:
+                    mask_n = offs_n < seq_len_k
+                    k = tl.load(k_ptrs, mask=mask_n[:, None], other=0.0)
+                else:
+                    k = tl.load(k_ptrs)
+            else:
+                mask_d = offs_d < head_dim
+                if CHECK_N:
+                    mask_n = offs_n < seq_len_k
+                    k = tl.load(k_ptrs, mask=(mask_n[:, None] & mask_d[None, :]), other=0.0)
+                else:
+                    k = tl.load(k_ptrs, mask=mask_d[None, :], other=0.0)
+
+            # Score GEMM in FP32: [BLOCK_M, BLOCK_D] @ [BLOCK_D, BLOCK_N]
+            s = tl.dot(q, tl.trans(k)) * qk_scale
+
+            if CHECK_CAUSAL or CHECK_N:
+                if CHECK_CAUSAL and CHECK_N:
+                    valid_mask = (offs_n[None, :] < seq_len_k) & (
+                        (offs_m[:, None] + causal_offset) >= offs_n[None, :]
+                    )
+                elif CHECK_CAUSAL:
+                    valid_mask = (offs_m[:, None] + causal_offset) >= offs_n[None, :]
+                else:
+                    valid_mask = offs_n[None, :] < seq_len_k
+
+                s = tl.where(valid_mask, s, -float("inf"))
+
+                # Guard against all-masked rows where m_ij == -inf so (-inf - -inf) != NaN
+                m_ij = tl.maximum(m_i, tl.max(s, 1))
+                m_ij_safe = tl.where(m_ij == -float("inf"), 0.0, m_ij)
+                p = tl.math.exp2(s - m_ij_safe[:, None])
+                alpha = tl.where(m_ij == -float("inf"), 0.0, tl.math.exp2(m_i - m_ij_safe))
+            else:
+                # Strictly unmasked, strictly in-bounds tile: no predicates needed
+                m_ij = tl.maximum(m_i, tl.max(s, 1))
+                p = tl.math.exp2(s - m_ij[:, None])
+                alpha = tl.math.exp2(m_i - m_ij)
+
+            l_i = l_i * alpha + tl.sum(p, 1)
+            acc = acc * alpha[:, None]
+
+            # Load V block after softmax to reduce live register pressure
+            v_ptrs = v_base + offs_n[:, None] * stride_vn + offs_d[None, :] * stride_vd
+            if EVEN_D:
+                if CHECK_N:
+                    mask_n = offs_n < seq_len_k
+                    v = tl.load(v_ptrs, mask=mask_n[:, None], other=0.0)
+                else:
+                    v = tl.load(v_ptrs)
+            else:
+                mask_d = offs_d < head_dim
+                if CHECK_N:
+                    mask_n = offs_n < seq_len_k
+                    v = tl.load(v_ptrs, mask=(mask_n[:, None] & mask_d[None, :]), other=0.0)
+                else:
+                    v = tl.load(v_ptrs, mask=mask_d[None, :], other=0.0)
+
+            acc = tl.dot(p.to(q.dtype), v, acc)
+            m_i = m_ij
+
+        return acc, l_i, m_i
+
     @triton.jit
     def _flash_attn_fwd_kernel(
         Q, K, V, Out,
-        sm_scale: tl.float32,
+        qk_scale: tl.float32,
         stride_qb, stride_qh, stride_qm, stride_qd,
         stride_kb, stride_kh, stride_kn, stride_kd,
         stride_vb, stride_vh, stride_vn, stride_vd,
         stride_ob, stride_oh, stride_om, stride_od,
         seq_len_q, seq_len_k,
-        num_heads,
         head_dim,
         BLOCK_M: tl.constexpr,
         BLOCK_N: tl.constexpr,
         BLOCK_D: tl.constexpr,
+        EVEN_D: tl.constexpr,
         IS_CAUSAL: tl.constexpr,
+        CAUSAL_BOTTOM_RIGHT: tl.constexpr,
     ):
         """
         Fused FlashAttention Forward Kernel.
 
         Grid dimensions:
-            - Program ID 0 (pid_m): Index of the query chunk along seq_len_q
-            - Program ID 1 (pid_bh): Flattened (batch_idx * num_heads + head_idx)
+            - Program ID 0 (pid_m): Query block index along seq_len_q
+            - Program ID 1 (off_h): Head index
+            - Program ID 2 (off_b): Batch index
         """
-        # --------------------------------------------------------------------
-        # 1. Identify current thread block coordinates
-        # --------------------------------------------------------------------
         pid_m = tl.program_id(0)
-        pid_bh = tl.program_id(1)
+        off_h = tl.program_id(1).to(tl.int64)
+        off_b = tl.program_id(2).to(tl.int64)
 
-        off_b = pid_bh // num_heads
-        off_h = pid_bh % num_heads
-
-        # Row indices for the Q block [BLOCK_M]
         offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-        # Hidden dimension indices [BLOCK_D]
         offs_d = tl.arange(0, BLOCK_D)
 
-        # --------------------------------------------------------------------
-        # 2. Base pointers for Q, K, V, and Out for this batch & head
-        # --------------------------------------------------------------------
         q_base = Q + off_b * stride_qb + off_h * stride_qh
         k_base = K + off_b * stride_kb + off_h * stride_kh
         v_base = V + off_b * stride_vb + off_h * stride_vh
         out_base = Out + off_b * stride_ob + off_h * stride_oh
 
-        # --------------------------------------------------------------------
-        # 3. Load Q tile into SRAM: shape [BLOCK_M, BLOCK_D]
-        # --------------------------------------------------------------------
         mask_m = offs_m < seq_len_q
-        mask_d = offs_d < head_dim
         q_ptrs = q_base + offs_m[:, None] * stride_qm + offs_d[None, :] * stride_qd
-        q = tl.load(q_ptrs, mask=(mask_m[:, None] & mask_d[None, :]), other=0.0)
+        if EVEN_D:
+            q = tl.load(q_ptrs, mask=mask_m[:, None], other=0.0)
+        else:
+            mask_d = offs_d < head_dim
+            q = tl.load(q_ptrs, mask=(mask_m[:, None] & mask_d[None, :]), other=0.0)
 
-        # --------------------------------------------------------------------
-        # 4. Initialize Online Softmax Accumulators
-        # --------------------------------------------------------------------
-        # Running row-wise maximum m_i, initialized to -infinity
-        m_i = tl.zeros([BLOCK_M], dtype=tl.float32) - float("inf")
-        # Running row-wise sum of exponentials l_i, initialized to 0
+        m_i = tl.full([BLOCK_M], -float("inf"), dtype=tl.float32)
         l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
-        # Running output accumulator in FP32 for precision: shape [BLOCK_M, BLOCK_D]
         acc = tl.zeros([BLOCK_M, BLOCK_D], dtype=tl.float32)
 
-        # --------------------------------------------------------------------
-        # 5. Determine Key / Value iteration bounds
-        # --------------------------------------------------------------------
-        # For causal attention, query row i only attends to key column j where j <= i.
-        # Queries in this block have index up to (pid_m + 1) * BLOCK_M - 1.
-        # Key blocks starting beyond this upper limit are entirely masked out.
         if IS_CAUSAL:
-            # Bottom-right causal alignment when seq_len_q != seq_len_k
-            causal_offset = seq_len_k - seq_len_q
+            causal_offset = (seq_len_k - seq_len_q) if CAUSAL_BOTTOM_RIGHT else 0
             max_key_idx = (pid_m + 1) * BLOCK_M - 1 + causal_offset
-            hi_bound = tl.minimum(seq_len_k, max_key_idx + 1)
+            hi_bound = tl.maximum(0, tl.minimum(seq_len_k, max_key_idx + 1))
+
+            # Full blocks guaranteed to be both in-bounds (< seq_len_k) and causally valid
+            safe_limit = tl.minimum(seq_len_k, tl.maximum(0, pid_m * BLOCK_M + causal_offset + 1))
+            full_end = (safe_limit // BLOCK_N) * BLOCK_N
+
+            # Phase 1: Strictly unmasked lower-triangular blocks
+            acc, l_i, m_i = _attn_fwd_inner(
+                acc, l_i, m_i, q,
+                k_base, v_base,
+                stride_kn, stride_kd, stride_vn, stride_vd,
+                qk_scale, offs_m, offs_d, seq_len_k, head_dim, causal_offset,
+                0, full_end,
+                BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, BLOCK_D=BLOCK_D,
+                EVEN_D=EVEN_D, CHECK_N=False, CHECK_CAUSAL=False,
+            )
+            # Phase 2: Diagonal / tail blocks requiring causal and/or boundary masks
+            acc, l_i, m_i = _attn_fwd_inner(
+                acc, l_i, m_i, q,
+                k_base, v_base,
+                stride_kn, stride_kd, stride_vn, stride_vd,
+                qk_scale, offs_m, offs_d, seq_len_k, head_dim, causal_offset,
+                full_end, hi_bound,
+                BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, BLOCK_D=BLOCK_D,
+                EVEN_D=EVEN_D, CHECK_N=True, CHECK_CAUSAL=True,
+            )
         else:
             causal_offset = 0
-            hi_bound = seq_len_k
+            full_end = (seq_len_k // BLOCK_N) * BLOCK_N
 
-        # --------------------------------------------------------------------
-        # 6. Inner Loop: Iterate over K and V blocks of size BLOCK_N
-        # --------------------------------------------------------------------
-        for start_n in range(0, hi_bound, BLOCK_N):
-            offs_n = start_n + tl.arange(0, BLOCK_N)
-            mask_n = offs_n < seq_len_k
+            # Phase 1: Full in-bounds blocks (no N masking needed)
+            acc, l_i, m_i = _attn_fwd_inner(
+                acc, l_i, m_i, q,
+                k_base, v_base,
+                stride_kn, stride_kd, stride_vn, stride_vd,
+                qk_scale, offs_m, offs_d, seq_len_k, head_dim, causal_offset,
+                0, full_end,
+                BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, BLOCK_D=BLOCK_D,
+                EVEN_D=EVEN_D, CHECK_N=False, CHECK_CAUSAL=False,
+            )
+            # Phase 2: Partial tail block if seq_len_k is not divisible by BLOCK_N
+            acc, l_i, m_i = _attn_fwd_inner(
+                acc, l_i, m_i, q,
+                k_base, v_base,
+                stride_kn, stride_kd, stride_vn, stride_vd,
+                qk_scale, offs_m, offs_d, seq_len_k, head_dim, causal_offset,
+                full_end, seq_len_k,
+                BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, BLOCK_D=BLOCK_D,
+                EVEN_D=EVEN_D, CHECK_N=True, CHECK_CAUSAL=False,
+            )
 
-            # Load K block: loaded with shape [BLOCK_D, BLOCK_N]
-            # (transposed in SRAM so Q @ K produces [BLOCK_M, BLOCK_N] directly)
-            k_ptrs = k_base + offs_d[:, None] * stride_kd + offs_n[None, :] * stride_kn
-            k = tl.load(k_ptrs, mask=(mask_d[:, None] & mask_n[None, :]), other=0.0)
-
-            # Compute S = (Q @ K) * sm_scale -> shape [BLOCK_M, BLOCK_N]
-            # Accumulate in float32 for high numerical fidelity
-            s = tl.dot(q, k) * sm_scale
-
-            # Apply boundary and causal masking
-            if IS_CAUSAL:
-                # Query index must be >= Key index
-                causal_cond = (offs_m[:, None] + causal_offset) >= offs_n[None, :]
-                valid_mask = mask_m[:, None] & mask_n[None, :] & causal_cond
-            else:
-                valid_mask = mask_m[:, None] & mask_n[None, :]
-
-            # Unused or causal-masked positions receive -inf
-            s = tl.where(valid_mask, s, -float("inf"))
-
-            # ----------------------------------------------------------------
-            # Online Softmax Update
-            # ----------------------------------------------------------------
-            # Step a: Compute row-maximum of current block
-            m_ij = tl.max(s, 1)
-
-            # Step b: New running maximum across all blocks seen so far
-            m_new = tl.maximum(m_i, m_ij)
-
-            # Step c: Rescaling factor for previously accumulated terms:
-            # alpha = exp(m_old - m_new)
-            # Guard against exp(-inf - (-inf)) which IEEE-754 evaluates to NaN:
-            alpha = tl.where(m_i == -float("inf"), 0.0, tl.exp(m_i - m_new))
-
-            # Step d: Exponentiate current scores with the new max:
-            # p = exp(s - m_new)
-            # Guard positions where s is -inf to strictly produce 0.0
-            p = tl.where(s == -float("inf"), 0.0, tl.exp(s - m_new[:, None]))
-
-            # Step e: Update running sum of exponentials
-            l_new = l_i * alpha + tl.sum(p, 1)
-
-            # Step f: Rescale previously accumulated output
-            acc = acc * alpha[:, None]
-
-            # Step g: Load V block: shape [BLOCK_N, BLOCK_D]
-            v_ptrs = v_base + offs_n[:, None] * stride_vn + offs_d[None, :] * stride_vd
-            v = tl.load(v_ptrs, mask=(mask_n[:, None] & mask_d[None, :]), other=0.0)
-
-            # Step h: Multiply attention probabilities by V and accumulate into acc
-            # Cast p to the data type of V (FP16 or BF16) to leverage Tensor Cores
-            p_elem = p.to(Q.dtype.element_ty)
-            acc += tl.dot(p_elem, v)
-
-            # Step i: Update loop states for next iteration
-            m_i = m_new
-            l_i = l_new
-
-        # --------------------------------------------------------------------
-        # 7. Final Normalization & Store
-        # --------------------------------------------------------------------
-        # Divide by running sum of exponentials to produce the exact softmax:
-        # O = acc / l_i
-        # Guard against 0 division for rows with zero attention (e.g. padding queries)
+        # Final normalization (guard rows with zero attention)
         l_safe = tl.where(l_i[:, None] > 0.0, l_i[:, None], 1.0)
         out = acc / l_safe
 
-        # Store result into Out tensor
         out_ptrs = out_base + offs_m[:, None] * stride_om + offs_d[None, :] * stride_od
-        mask_out = mask_m[:, None] & mask_d[None, :]
-        tl.store(out_ptrs, out.to(Q.dtype.element_ty), mask=mask_out)
+        if EVEN_D:
+            tl.store(out_ptrs, out.to(q.dtype), mask=mask_m[:, None])
+        else:
+            mask_d = offs_d < head_dim
+            tl.store(out_ptrs, out.to(q.dtype), mask=(mask_m[:, None] & mask_d[None, :]))
+
+    _AUTOTUNE_CONFIGS = [
+        triton.Config({"BLOCK_M": 128, "BLOCK_N": 64}, num_stages=2, num_warps=4),
+        triton.Config({"BLOCK_M": 128, "BLOCK_N": 64}, num_stages=3, num_warps=4),
+        triton.Config({"BLOCK_M": 128, "BLOCK_N": 64}, num_stages=2, num_warps=8),
+        triton.Config({"BLOCK_M": 128, "BLOCK_N": 32}, num_stages=3, num_warps=4),
+        triton.Config({"BLOCK_M": 64, "BLOCK_N": 64}, num_stages=2, num_warps=4),
+        triton.Config({"BLOCK_M": 64, "BLOCK_N": 64}, num_stages=3, num_warps=4),
+        triton.Config({"BLOCK_M": 64, "BLOCK_N": 32}, num_stages=3, num_warps=4),
+        triton.Config({"BLOCK_M": 64, "BLOCK_N": 32}, num_stages=2, num_warps=4),
+        triton.Config({"BLOCK_M": 32, "BLOCK_N": 32}, num_stages=2, num_warps=4),
+        triton.Config({"BLOCK_M": 32, "BLOCK_N": 32}, num_stages=1, num_warps=4),
+    ]
+
+    def _prune_autotune_configs(configs, named_args, **kwargs):
+        block_d = named_args.get("BLOCK_D", kwargs.get("BLOCK_D", 64))
+        seq_len_q = named_args.get("seq_len_q", kwargs.get("seq_len_q", 1024))
+        if block_d > 128:
+            # Keep tile footprint within ~96 KB shared memory for BLOCK_D=256
+            return [
+                cfg for cfg in configs
+                if cfg.kwargs["BLOCK_M"] <= 64
+                and cfg.kwargs["BLOCK_N"] <= 32
+                and cfg.num_stages <= 2
+            ]
+        if seq_len_q <= 512:
+            # Smaller BLOCK_M increases SM occupancy for short sequences
+            return [
+                cfg for cfg in configs
+                if cfg.num_stages >= 2 and cfg.kwargs["BLOCK_M"] <= 64
+            ]
+        return [
+            cfg for cfg in configs
+            if cfg.num_stages >= 2 and cfg.kwargs["BLOCK_M"] >= 64
+        ]
+
+    _flash_attn_fwd_kernel_autotuned = triton.autotune(
+        configs=_AUTOTUNE_CONFIGS,
+        key=["seq_len_q", "seq_len_k", "head_dim", "IS_CAUSAL", "CAUSAL_BOTTOM_RIGHT"],
+        prune_configs_by={"early_config_prune": _prune_autotune_configs},
+        cache_results=True,
+    )(_flash_attn_fwd_kernel)
 
 else:
+
+    _LOG2_E = 1.4426950408889634
 
     def _flash_attn_fwd_kernel(*args, **kwargs):
         raise RuntimeError(
@@ -238,6 +339,7 @@ def flash_attn_triton(
     sm_scale: Optional[float] = None,
     block_m: Optional[int] = None,
     block_n: Optional[int] = None,
+    causal_bottom_right: bool = False,
 ) -> "torch.Tensor":
     """
     Forward-pass FlashAttention using the custom Triton JIT kernel.
@@ -246,13 +348,16 @@ def flash_attn_triton(
         q: Query tensor of shape (batch_size, num_heads, seq_len_q, head_dim)
         k: Key tensor of shape (batch_size, num_heads, seq_len_k, head_dim)
         v: Value tensor of shape (batch_size, num_heads, seq_len_k, head_dim)
-        is_causal: If True, applies causal masking (lower triangular attention).
+        is_causal: If True, applies causal masking.
         sm_scale: Softmax scaling factor. Defaults to 1.0 / sqrt(head_dim).
-        block_m: Query tile size along seq_len. Defaults to 128 (or 64 for D >= 128).
-        block_n: Key/Value tile size along seq_len. Defaults to 64.
+        block_m: Optional manual query tile size along seq_len (disables autotuning).
+        block_n: Optional manual key/value tile size along seq_len (disables autotuning).
+        causal_bottom_right: When is_causal=True and seq_len_q != seq_len_k, aligns the
+            causal diagonal to the bottom-right (KV-cache decoding) instead of top-left
+            (PyTorch SDPA default).
 
     Returns:
-        Output tensor of shape (batch_size, num_heads, seq_len_q, head_dim)
+        Contiguous output tensor of shape (batch_size, num_heads, seq_len_q, head_dim)
         with the same dtype and device as q.
     """
     if not TRITON_AVAILABLE:
@@ -292,7 +397,12 @@ def flash_attn_triton(
             f"Key sequence length ({seq_len_k}) must match Value sequence length ({seq_len_v})"
         )
 
-    # 2. Validate device and dtype
+    if head_dim <= 0 or head_dim > 256:
+        raise ValueError(
+            f"Unsupported head_dim={head_dim}. Supported range is 1 <= head_dim <= 256."
+        )
+
+    # 2. Validate device, dtype, and autograd
     if not (q.is_cuda and k.is_cuda and v.is_cuda):
         raise ValueError("All input tensors must reside on a CUDA device.")
 
@@ -306,51 +416,73 @@ def flash_attn_triton(
             f"FlashAttention Tensor Core kernels require float16 or bfloat16, but got {q.dtype}"
         )
 
-    # 3. Default scale factor: 1.0 / sqrt(head_dim)
+    if q.requires_grad or k.requires_grad or v.requires_grad:
+        raise RuntimeError(
+            "flash_attn_triton only implements the forward pass and does not support "
+            "autograd (requires_grad=True)."
+        )
+
+    # Handle empty sequence lengths cleanly without launching a 0-sized CUDA grid
+    if seq_len_q == 0 or batch_size == 0 or num_heads == 0:
+        return torch.empty(q.shape, device=q.device, dtype=q.dtype)
+    if seq_len_k == 0:
+        return torch.zeros(q.shape, device=q.device, dtype=q.dtype)
+
+    # 3. Default scale factor converted to log2 base for hardware exp2
     if sm_scale is None:
         sm_scale = 1.0 / math.sqrt(head_dim)
+    qk_scale = sm_scale * _LOG2_E
 
-    # 4. Block sizes selection
-    # Head dimension padded to next power of 2 for GPU matrix multiplication
-    block_d = triton.next_power_of_2(head_dim)
+    # 4. Head dimension padded to next power of 2 (min 16 for tl.dot Tensor Core tiles)
+    block_d = max(16, triton.next_power_of_2(head_dim))
+    even_d = head_dim == block_d
 
-    if block_m is None:
-        # When head_dim is large (>= 128), smaller BLOCK_M reduces SRAM pressure
-        block_m = 64 if head_dim >= 128 else 128
+    # 5. Allocate contiguous output tensor (safe even if q has broadcast/non-contiguous strides)
+    out = torch.empty(q.shape, device=q.device, dtype=q.dtype)
 
-    if block_n is None:
-        block_n = 64
-
-    # 5. Allocate output tensor
-    out = torch.empty_like(q)
-
-    # 6. Grid setup:
-    # Dimension 0: Number of query blocks along sequence length
-    # Dimension 1: Batch size * Number of heads
-    grid = (triton.cdiv(seq_len_q, block_m), batch_size * num_heads)
-
-    # Configure warp count: 4 warps (128 threads) is standard for 64x64/128x64 tiles
-    num_warps = 4 if head_dim <= 64 else 8
-    num_stages = 2
-
-    # 7. Launch kernel
-    _flash_attn_fwd_kernel[grid](
-        q, k, v, out,
-        sm_scale,
-        q.stride(0), q.stride(1), q.stride(2), q.stride(3),
-        k.stride(0), k.stride(1), k.stride(2), k.stride(3),
-        v.stride(0), v.stride(1), v.stride(2), v.stride(3),
-        out.stride(0), out.stride(1), out.stride(2), out.stride(3),
-        seq_len_q, seq_len_k,
-        num_heads,
-        head_dim,
-        BLOCK_M=block_m,
-        BLOCK_N=block_n,
-        BLOCK_D=block_d,
-        IS_CAUSAL=is_causal,
-        num_warps=num_warps,
-        num_stages=num_stages,
-    )
+    # 6. Launch autotuned kernel unless caller explicitly overrides tile sizes
+    if block_m is None and block_n is None:
+        grid = lambda META: (triton.cdiv(seq_len_q, META["BLOCK_M"]), num_heads, batch_size)
+        _flash_attn_fwd_kernel_autotuned[grid](
+            q, k, v, out,
+            qk_scale,
+            q.stride(0), q.stride(1), q.stride(2), q.stride(3),
+            k.stride(0), k.stride(1), k.stride(2), k.stride(3),
+            v.stride(0), v.stride(1), v.stride(2), v.stride(3),
+            out.stride(0), out.stride(1), out.stride(2), out.stride(3),
+            seq_len_q, seq_len_k,
+            head_dim,
+            BLOCK_D=block_d,
+            EVEN_D=even_d,
+            IS_CAUSAL=is_causal,
+            CAUSAL_BOTTOM_RIGHT=causal_bottom_right,
+        )
+    else:
+        if block_m is None:
+            block_m = 32 if head_dim > 128 else (64 if head_dim >= 128 else 128)
+        if block_n is None:
+            block_n = 32 if head_dim > 128 else 64
+        grid = (triton.cdiv(seq_len_q, block_m), num_heads, batch_size)
+        num_warps = 4 if head_dim <= 64 or head_dim > 128 else 8
+        num_stages = 1 if head_dim > 128 else 2
+        _flash_attn_fwd_kernel[grid](
+            q, k, v, out,
+            qk_scale,
+            q.stride(0), q.stride(1), q.stride(2), q.stride(3),
+            k.stride(0), k.stride(1), k.stride(2), k.stride(3),
+            v.stride(0), v.stride(1), v.stride(2), v.stride(3),
+            out.stride(0), out.stride(1), out.stride(2), out.stride(3),
+            seq_len_q, seq_len_k,
+            head_dim,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            BLOCK_D=block_d,
+            EVEN_D=even_d,
+            IS_CAUSAL=is_causal,
+            CAUSAL_BOTTOM_RIGHT=causal_bottom_right,
+            num_warps=num_warps,
+            num_stages=num_stages,
+        )
 
     return out
 
